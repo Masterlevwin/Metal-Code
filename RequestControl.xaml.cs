@@ -14,6 +14,7 @@ using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.ComponentModel;
 using System.Data;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
@@ -22,6 +23,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Data;
 using System.Windows.Input;
+using System.Windows.Media;
 
 namespace Metal_Code
 {
@@ -132,10 +134,12 @@ namespace Metal_Code
 
         private void OnTechItemPropertyChanged(object? sender, PropertyChangedEventArgs e)
         {
-            // Проверяем только нужные свойства для оптимизации
-            if (e.PropertyName is nameof(TechItem.Sizes) or nameof(TechItem.Destiny) or nameof(TechItem.Count))
+            if (e.PropertyName is nameof(TechItem.Sizes) or nameof(TechItem.Destiny) or nameof(TechItem.Count)
+                or nameof(TechItem.IsPurchased) or nameof(TechItem.NumberName))
             {
                 UpdateIsAvailable();
+                if (e.PropertyName is nameof(TechItem.IsPurchased) or nameof(TechItem.Count) or nameof(TechItem.NumberName))
+                    SyncBasketsFromTechItems();
             }
         }
 
@@ -147,11 +151,12 @@ namespace Metal_Code
 
         private bool IsTechItemValid(TechItem item)
         {
-            return !string.IsNullOrWhiteSpace(item?.Sizes)
-                && !string.IsNullOrWhiteSpace(item?.Destiny)
-                && !string.IsNullOrWhiteSpace(item?.Count);
+            if (item == null || string.IsNullOrWhiteSpace(item.NumberName)) return false;
+            if (item.IsPurchased) return !string.IsNullOrWhiteSpace(item.Count);
+            return !string.IsNullOrWhiteSpace(item.Sizes)
+                && !string.IsNullOrWhiteSpace(item.Destiny)
+                && !string.IsNullOrWhiteSpace(item.Count);
         }
-
 
         // Конструктор
         public RequestControl(List<string> paths)
@@ -159,9 +164,14 @@ namespace Metal_Code
             InitializeComponent();
             DataContext = this;
             TechItems = new ObservableCollection<TechItem>();
+            // ⭐ Шаблоны загружаем сразу, не дожидаясь Loaded:
+            // список внутри Expander, его контент создаётся/выгружается при сворачивании
+            db.Templates.Load();
+            Templates = db.Templates.Local.ToObservableCollection();
+            OnPropertyChanged(nameof(Templates));
+
             Update_Paths(paths);
         }
-
 
         //-----настройка контрола при загрузке-----//
         private void RequestControl_Loaded(object sender, RoutedEventArgs e)
@@ -176,11 +186,10 @@ namespace Metal_Code
         private void Update_Paths(List<string> paths)
         {
             if (paths.Count == 0) return;
-
             Paths = paths;
             PathsList.ItemsSource = Paths.Select(x => Path.GetFileNameWithoutExtension(x));
-
-            //если выбранный файл и есть заявка, загружаем ее данные
+            SettingsExpander.IsExpanded = true; // показываем список новых файлов
+                                                //если выбранный файл и есть заявка, загружаем ее данные
             if (Paths.Count == 1 && (Paths[0].Contains("Заявка") || Paths[0].Contains("Ведомость"))) Load_Request(Paths[0]);
         }
 
@@ -264,6 +273,8 @@ namespace Metal_Code
                         }
                     }
 
+                    techItem.IsPurchased = table.Rows[i].ItemArray.Length > 13 && $"{table.Rows[i].ItemArray[13]}".Trim() == "да";
+
                     TechItems.Add(techItem);
                 }
 
@@ -289,6 +300,12 @@ namespace Metal_Code
                 }
                 stream.Close();
 
+                // ⭐ Восстановление структуры сборок
+                DataTable? assemblyTable = result.Tables.Cast<DataTable>()
+                    .FirstOrDefault(t => t.TableName == AssemblySheetName);
+                if (assemblyTable == null && result.Tables.Count > 2) assemblyTable = result.Tables[2];
+                if (assemblyTable != null) LoadAssembliesSheet(assemblyTable);
+
                 // 🔥 НОВОЕ: Показываем ОДНО сводное сообщение после завершения цикла
                 if (failedDxfFiles.Count > 0)
                 {
@@ -307,7 +324,11 @@ namespace Metal_Code
                 }
 
                 if (TechItems.Count > 0)
+                {
+                    SyncBasketsFromTechItems();
                     MainWindow.M.StatusBegin("Заявка загружена", MainWindow.StatusMessageType.Success);
+                    SettingsExpander.IsExpanded = false;
+                }
             }
             catch (Exception ex) { MessageBox.Show($"{ex.Message}\nФорма этой заявки не поддерживается функцией загрузки."); }
         }
@@ -384,7 +405,13 @@ namespace Metal_Code
 
 
         //-----анализ файлов по выбранному шаблону-----//
-        private void Analyze_Paths(object sender, RoutedEventArgs e) { Analyze_Paths(); }
+        private void Analyze_Paths(object sender, RoutedEventArgs e)
+        {
+            Analyze_Paths();
+            // Сворачиваем блок настройки, чтобы таблица деталей получила максимум места
+            if (TechItems.Count > 0)
+                SettingsExpander.IsExpanded = false;
+        }
 
         private void Analyze_Paths()
         {
@@ -763,7 +790,7 @@ namespace Metal_Code
             requestsheet.Cells[TechItems.Count + 3, 6, TechItems.Count + 3, 7].Style.Border.BorderAround(ExcelBorderStyle.Medium);
 
             //устанавливаем заголовки таблицы
-            List<string> _heads = new() { "№", "№ чертежа", "Профиль", "Размеры", "Металл", "Толщина", "Кол-во деталей", "Маршрут", "Давальч", "Исходник", "Путь к модели", "Сген", "Гравировка" };
+            List<string> _heads = new() { "№", "№ чертежа", "Профиль", "Размеры", "Металл", "Толщина", "Кол-во деталей", "Маршрут", "Давальч", "Исходник", "Путь к модели", "Сген", "Гравировка", "ПКИ" };
             for (int head = 0; head < _heads.Count; head++) requestsheet.Cells[2, head + 1].Value = _heads[head];
 
             //string message = "";
@@ -782,6 +809,7 @@ namespace Metal_Code
                 requestsheet.Cells[i + 3, 11].Value = TechItems[i].PathToModel;
                 requestsheet.Cells[i + 3, 12].Value = TechItems[i].IsGenerated ? "да" : "";
                 requestsheet.Cells[i + 3, 13].Value = TechItems[i].TextMarking;
+                requestsheet.Cells[i + 3, 14].Value = TechItems[i].IsPurchased ? "да" : "";
             }
 
             requestsheet.Column(10).Hidden = true;
@@ -811,6 +839,13 @@ namespace Metal_Code
             requestsheet.Cells[2, 1, 2, 13].Style.Font.Bold = true;
             requestsheet.Cells.AutoFitColumns();
             ordersheet.Cells.AutoFitColumns();
+
+            // ⭐ Третий лист: структура сборок для последующего восстановления
+            if (AssemblyWindow.A.Assemblies.Count > 0)
+            {
+                ExcelWorksheet assemblysheet = workbook.Workbook.Worksheets.Add(AssemblySheetName);
+                SaveAssembliesSheet(assemblysheet);
+            }
 
             //сохраняем книгу в файл Excel
             try { workbook.SaveAs($"{Path.GetDirectoryName(Paths[0])}\\Заявка.xlsx"); }
@@ -854,7 +889,7 @@ namespace Metal_Code
         {
             try
             {
-                MainWindow.M.ClearDetails();     // удаляем все детали
+                MainWindow.M.ClearDetails(keepAssemblies: true);     // удаляем все детали
                 MainWindow.M.ClearCalculate();   // очищаем расчет
 
                 float density = 7.85f;           // плотность материала по умолчанию
@@ -862,8 +897,11 @@ namespace Metal_Code
                 int count = (int)MainWindow.Parser(CountText.Text);     // кол-во комплектов
                 count = count > 0 ? count : 1;
 
+                var purchasedSnapshot = TechItems.Where(t => t.IsPurchased)
+                    .Select(t => new { t.NumberName, t.Material, t.Destiny, t.Count }).ToList();
+
                 // группируем детали по материалу и толщине
-                var groups = TechItems.GroupBy(m => new { m.Material, m.Destiny });
+                var groups = TechItems.Where(t => !t.IsPurchased).GroupBy(m => new { m.Material, m.Destiny });
 
                 foreach (var group in groups)
                 {
@@ -944,7 +982,9 @@ namespace Metal_Code
 
                                         Part part = new(techItem.NumberName)
                                         {
-                                            Count = (int)MainWindow.Parser(techItem.Count) * count,
+                                            Count = IsStructureApplied
+    ? (int)MainWindow.Parser(techItem.Count)          // количество уже итоговое (из структуры)
+    : (int)MainWindow.Parser(techItem.Count) * count, // классический режим: номинал × комплекты
                                             Metal = m.Name,
                                             Destiny = destiny,
                                             Width = techItem.Width,
@@ -1086,7 +1126,9 @@ namespace Metal_Code
                                     {
                                         Part part = new(techItem.NumberName)
                                         {
-                                            Count = (int)MainWindow.Parser(techItem.Count) * count,
+                                            Count = IsStructureApplied
+    ? (int)MainWindow.Parser(techItem.Count)          // количество уже итоговое (из структуры)
+    : (int)MainWindow.Parser(techItem.Count) * count, // классический режим: номинал × комплекты
                                             Metal = m.Name,
                                             Destiny = typeControl.S,
                                             Width = techItem.Width,
@@ -1132,7 +1174,25 @@ namespace Metal_Code
                         }
                 }
 
-                MainWindow.M.CloseRequestControl();
+                // Количество уже записано в реальные детали → источник истины теперь детали.
+                // Переводим окно сборок в классический режим, чтобы не было двойного вывода.
+                MainWindow.M.TotalResult();                        // наполняем M.Parts реальными деталями
+                AssemblyWindow.A.IsStructureMode = false;
+                MainWindow.M.isAssemblyOffer = AssemblyWindow.A.Assemblies.Count > 0;
+                AssemblyWindow.A.RefreshCurrentPartsUI();
+                MainWindow.M.CloseRequestControl();   // внутри очищаются виртуальные ПКИ заявки
+
+                // ⭐ Создаём реальные ПКИ из строк заявки (цена задаётся уже в режиме расчёта)
+                int kitsForBaskets = IsStructureApplied ? 1 : count;
+                foreach (var p in purchasedSnapshot)
+                {
+                    MainWindow.M.AddBasket(new Part(p.NumberName)
+                    {
+                        Count = Math.Max(1, (int)MainWindow.Parser(p.Count) * kitsForBaskets),
+                        Metal = p.Material,
+                        Destiny = MainWindow.Parser(p.Destiny),
+                    });
+                }
 
                 MainWindow.M.IsExpressOffer = true;
                 MessageBox.Show($"Предварительный расчет создан.\nПроверьте все данные по списку нарезанных деталей!");
@@ -1404,6 +1464,400 @@ namespace Metal_Code
                             $"Пересохраните файл в CAD-программе и попробуйте снова.");
                         }
             }
+        }
+
+
+        // ===== Мост заявки в окно сборок =====
+        private Dictionary<string, string>? _countUndo;
+
+        private bool _canUndoApply;
+        public bool CanUndoApply
+        {
+            get => _canUndoApply;
+            set { if (_canUndoApply != value) { _canUndoApply = value; OnPropertyChanged(); } }
+        }
+
+        /// Признак: количества выведены из структуры (для Show_ExpressOffer)
+        public bool IsStructureApplied => AssemblyWindow.A.IsStructureMode && AssemblyWindow.A.StructureApplied;
+
+        private void OpenAssemblyStructure(object sender, RoutedEventArgs e)
+        {
+            if (TechItems.Count == 0)
+            {
+                MainWindow.M.StatusBegin("Сначала проанализируйте файлы заявки.", MainWindow.StatusMessageType.Error);
+                return;
+            }
+            var empty = TechItems.Count(t => string.IsNullOrWhiteSpace(t.NumberName));
+            var dupes = TechItems.Where(t => !string.IsNullOrWhiteSpace(t.NumberName))
+                                 .GroupBy(t => t.NumberName).Where(g => g.Count() > 1)
+                                 .Select(g => g.Key).ToList();
+            if (empty > 0 || dupes.Count > 0)
+            {
+                MessageBox.Show(
+                    "Для расчёта по структуре имена деталей (№ чертежа) должны быть заполнены и уникальны.\n" +
+                    (empty > 0 ? $"Пустых имён: {empty}\n" : "") +
+                    (dupes.Count > 0 ? $"Повторы: {string.Join(", ", dupes.Take(5))}\n" : "") +
+                    "Используйте «Генерация» или исправьте имена вручную.",
+                    "Проверка имён", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            SyncBasketsFromTechItems();
+            SyncPartsFromTechItems();
+            int kits = (int)MainWindow.Parser(CountText.Text);
+            AssemblyWindow.A.IsStructureMode = true;
+            AssemblyWindow.A.KitCount = kits > 0 ? kits : 1;
+            AssemblyWindow.A.RefreshCurrentPartsUI();
+            AssemblyWindow.A.Show();
+            AssemblyWindow.A.Activate();
+        }
+
+        /// Создаёт виртуальные детали из строк заявки и помещает их в M.Parts
+        private void SyncPartsFromTechItems()
+        {
+            var parts = new ObservableCollection<Part>();
+            foreach (var t in TechItems.Where(t => !t.IsPurchased))
+            {
+                float destiny = t.Thickness > 0 ? (float)t.Thickness : MainWindow.Parser(t.Destiny);
+                var part = new Part(t.NumberName)
+                {
+                    Count = Math.Max(1, (int)MainWindow.Parser(t.Count)),
+                    Metal = ResolveMetalName(t.Material),
+                    Destiny = destiny,
+                    Width = t.Width,
+                    Height = t.Height,
+                    PartType = t.PartType,
+                    DisplayGeometry = t.DisplayGeometry,
+                };
+
+                bool isTube = t.PartType is PartType.RectangularTube or PartType.RoundTube
+                           or PartType.Angle or PartType.Channel or PartType.IBeam
+                           or PartType.Circle or PartType.SquareBar;
+                if (isTube)
+                {
+                    part.Description = "Т";
+                    part.Length = MainWindow.Parser(t.Sizes);
+                    float perimeter = t.PartType == PartType.RectangularTube
+                        ? (float)(2 * (t.Width + t.Height))
+                        : (float)(Math.PI * t.Width);
+                    // GetGeometricSquare для труб: width * 1e6 * 1 / 1e6 = периметр (м) × длина
+                    part.PropsDict[100] = new List<string>
+            {
+                perimeter.ToString(CultureInfo.InvariantCulture), "0",
+                part.Length.ToString(CultureInfo.InvariantCulture)
+            };
+                }
+                else
+                {
+                    part.PropsDict[100] = new List<string>
+            {
+                t.Width.ToString(CultureInfo.InvariantCulture),
+                t.Height.ToString(CultureInfo.InvariantCulture)
+            };
+                }
+
+                part.ImageBytes = RenderTechItemImage(t);
+                parts.Add(part);
+            }
+            MainWindow.M.Parts = parts;
+        }
+
+        private static string ResolveMetalName(string? material)
+        {
+            string m = (material ?? "").Trim().ToLowerInvariant();
+            string mapped = m switch { "br" => "латунь", "cu" => "медь", "al" => "амг2", "" => "ст3", _ => m };
+            var metal = MainWindow.M.Metals.FirstOrDefault(x =>
+                x.Name != null && x.Name.Equals(mapped, StringComparison.OrdinalIgnoreCase));
+            if (metal?.Name != null) return metal.Name;
+            metal = MainWindow.M.Metals.FirstOrDefault(x =>
+                x.Name != null && x.Name.Contains(mapped, StringComparison.OrdinalIgnoreCase));
+            return metal?.Name ?? "ст3";
+        }
+
+        private static byte[]? RenderTechItemImage(TechItem t)
+        {
+            if (t.DisplayGeometry == null || t.DisplayGeometry.IsEmpty()) return null;
+            try
+            {
+                var path = new System.Windows.Shapes.Path
+                {
+                    Data = t.DisplayGeometry,
+                    Stroke = Brushes.Black,
+                    StrokeThickness = 1,
+                    Stretch = Stretch.Uniform
+                };
+                var viewbox = new Viewbox { Child = path, Width = 60, Height = 60, Stretch = Stretch.Uniform };
+                return WpfImageHelper.RenderVisualToPng(viewbox, 60, 60);
+            }
+            catch { return null; }
+        }
+
+        /// Синхронизирует ПКИ режима заявки с BasketControls главного окна.
+        /// В режиме заявки все корзины созданы из заявки, поэтому пересоздаём их целиком.
+        public void SyncBasketsFromTechItems()
+        {
+            var purchased = TechItems.Where(t => t.IsPurchased).ToList();
+            if (purchased.Count == 0 && MainWindow.M.BasketControls.Count == 0) return;
+
+            while (MainWindow.M.BasketControls.Count > 0) MainWindow.M.BasketControls[^1].Remove();
+
+            foreach (var t in purchased)
+            {
+                MainWindow.M.AddBasket(new Part(t.NumberName)
+                {
+                    Count = Math.Max(1, (int)MainWindow.Parser(t.Count)),
+                    Metal = t.Material,
+                    Destiny = MainWindow.Parser(t.Destiny),
+                });
+            }
+
+            if (AssemblyWindow.A.IsVisible) AssemblyWindow.A.RefreshCurrentPartsUI();
+        }
+
+        private void Add_PurchasedItem(object sender, RoutedEventArgs e)
+        {
+            TechItems.Add(new TechItem { IsPurchased = true, Count = "1" });
+        }
+
+        /// Вызывается из AssemblyWindow.ApplyBom: записывает итоги в строки заявки
+        public void ApplyBomToRequest(Dictionary<string, int> totals)
+        {
+            _countUndo = TechItems.ToDictionary(t => t.NumberName ?? "", t => t.Count ?? "");
+            foreach (var t in TechItems)
+                if (totals.TryGetValue(t.NumberName ?? "", out int total))
+                    t.Count = total.ToString();
+
+            RequestGrid.Items.Refresh();
+            SyncBasketsFromTechItems();
+            OnPropertyChanged(nameof(TechItems));
+            CanUndoApply = true;
+            UpdateIsAvailable();
+        }
+
+        private void UndoApply(object sender, RoutedEventArgs e)
+        {
+            if (_countUndo == null) return;
+            foreach (var t in TechItems)
+                if (_countUndo.TryGetValue(t.NumberName ?? "", out string? old))
+                    t.Count = old;
+            _countUndo = null;
+            CanUndoApply = false;
+            RequestGrid.Items.Refresh();
+            OnPropertyChanged(nameof(TechItems));
+            MainWindow.M.StatusBegin("Количества восстановлены до применения структуры.", MainWindow.StatusMessageType.Info);
+        }
+
+        // ===== Структура сборок: лист "Сборки" =====
+        private const string AssemblySheetName = "Сборки";
+
+        private void SaveAssembliesSheet(ExcelWorksheet sheet)
+        {
+            var A = AssemblyWindow.A;
+
+            sheet.Cells[1, 1, 1, 9].Merge = true;
+            sheet.Cells[1, 1].Value = "Структура сборок";
+            sheet.Cells[1, 1].Style.Font.Size = 16;
+            sheet.Cells[1, 1].Style.Font.Bold = true;
+            sheet.Cells[1, 1].Style.HorizontalAlignment = ExcelHorizontalAlignment.Center;
+            sheet.Row(1).Height = 24;
+
+            string[] heads = { "№", "Ур.", "Тип", "Наименование", "Кол-во", "Сварка, мм", "Свар", "RAL", "Структура", "Узел", "Родитель", "ID типа" };
+            for (int i = 0; i < heads.Length; i++) sheet.Cells[2, i + 1].Value = heads[i];
+            var headRange = sheet.Cells[2, 1, 2, heads.Length];
+            headRange.Style.Font.Bold = true;
+            headRange.Style.WrapText = true;
+            headRange.Style.HorizontalAlignment = ExcelHorizontalAlignment.Center;
+            headRange.Style.VerticalAlignment = ExcelVerticalAlignment.Center;
+            headRange.Style.Fill.SetBackground(System.Drawing.Color.LightGray);
+            sheet.Row(2).Height = 28;
+
+            int row = 3, nodeId = 0, number = 1;
+
+            void WriteNode(Assembly node, int parentId, int level)
+            {
+                nodeId++;
+                int myId = nodeId;
+                int r = row++;
+
+                sheet.Cells[r, 1].Value = number++;
+                sheet.Cells[r, 2].Value = level;
+                sheet.Cells[r, 3].Value = "Сборка";
+                sheet.Cells[r, 4].Value = node.Title;
+                sheet.Cells[r, 4].Style.Indent = level;
+                sheet.Cells[r, 5].Value = node.Count;
+                sheet.Cells[r, 6].Value = node.Weld;
+                sheet.Cells[r, 7].Value = node.Type;
+                sheet.Cells[r, 8].Value = node.Ral;
+                sheet.Cells[r, 9].Value = node.Structure;
+                sheet.Cells[r, 10].Value = myId;
+                sheet.Cells[r, 11].Value = parentId;
+                sheet.Cells[r, 12].Value = node.TypeId.ToString();
+
+                var range = sheet.Cells[r, 1, r, 9];
+                range.Style.Font.Bold = true;
+                range.Style.Fill.SetBackground(level == 0
+                    ? System.Drawing.Color.LightSteelBlue
+                    : System.Drawing.Color.LemonChiffon);
+                sheet.Cells[r, 5].Style.Font.Color.SetColor(System.Drawing.Color.Red);
+
+                foreach (Particle p in node.Particles)
+                {
+                    int pr = row++;
+                    sheet.Cells[pr, 1].Value = number++;
+                    sheet.Cells[pr, 2].Value = level + 1;
+                    sheet.Cells[pr, 3].Value = "Деталь";
+                    sheet.Cells[pr, 4].Value = p.Title;
+                    sheet.Cells[pr, 4].Style.Indent = level + 1;
+                    sheet.Cells[pr, 5].Value = p.Count;
+                    sheet.Cells[pr, 5].Style.Font.Bold = true;
+                    sheet.Cells[pr, 11].Value = myId;
+                }
+
+                foreach (Assembly sub in node.SubAssemblies) WriteNode(sub, myId, level + 1);
+            }
+
+            foreach (Assembly root in A.Assemblies) WriteNode(root, 0, 0);
+            int lastDataRow = row - 1;
+
+            // ---- Метаданные: опознаются по маркеру в колонке "Тип" ----
+            row++;
+            sheet.Cells[row, 3].Value = "Количество из структуры:";
+            sheet.Cells[row, 4].Value = A.IsStructureMode ? "да" : "нет";
+            row++;
+            sheet.Cells[row, 3].Value = "Количество применено:";
+            sheet.Cells[row, 4].Value = A.StructureApplied ? "да" : "нет";
+            row++;
+            sheet.Cells[row, 3].Value = "Сварка (общ):";
+            sheet.Cells[row, 4].Value = A.LooseWeld;
+            sheet.Cells[row, 5].Value = A.LooseWeldType;
+            row++;
+            sheet.Cells[row, 3].Value = "Окраска (общ):";
+            sheet.Cells[row, 4].Value = A.LooseRal;
+            sheet.Cells[row, 5].Value = A.LooseStructure;
+            sheet.Cells[row - 3, 3, row, 5].Style.Font.Italic = true;
+
+            if (lastDataRow >= 3)
+            {
+                var table = sheet.Cells[2, 1, lastDataRow, 9];
+                table.Style.Border.Bottom.Style = ExcelBorderStyle.Thin;
+                table.Style.Border.Right.Style = ExcelBorderStyle.Thin;
+                table.Style.Border.BorderAround(ExcelBorderStyle.Medium);
+                table.Style.VerticalAlignment = ExcelVerticalAlignment.Center;
+                sheet.Cells[3, 1, lastDataRow, 3].Style.HorizontalAlignment = ExcelHorizontalAlignment.Center;
+                sheet.Cells[3, 5, lastDataRow, 9].Style.HorizontalAlignment = ExcelHorizontalAlignment.Center;
+            }
+
+            sheet.Column(10).Hidden = true;
+            sheet.Column(11).Hidden = true;
+            sheet.Column(12).Hidden = true;
+            sheet.Cells.AutoFitColumns();
+            if (sheet.Column(4).Width < 40) sheet.Column(4).Width = 40;
+            sheet.View.FreezePanes(3, 1);
+            sheet.PrinterSettings.FitToPage = true;
+            sheet.PrinterSettings.FitToWidth = 1;
+            sheet.PrinterSettings.FitToHeight = 0;
+        }
+
+        private void LoadAssembliesSheet(DataTable table)
+        {
+            if (table.Rows.Count < 3) return;
+
+            var nodes = new Dictionary<int, Assembly>();
+            var roots = new List<Assembly>();
+            bool structureMode = false, structureApplied = false;
+            string looseWeld = "", looseWeldType = "одн", looseRal = "", looseStructure = "глян";
+
+            // виртуальные детали должны существовать до восстановления состава
+            SyncPartsFromTechItems();
+
+            AssemblyWindow.A.BeginBulkLoad();
+            try
+            {
+                for (int i = 2; i < table.Rows.Count; i++)   // 0 — заголовок, 1 — шапка
+                {
+                    object[] c = table.Rows[i].ItemArray!;
+                    if (c.Length < 5) continue;
+                    string kind = $"{c[2]}".Trim();
+
+                    switch (kind)
+                    {
+                        case "Количество из структуры:":
+                            structureMode = $"{c[3]}".Trim().Equals("да", StringComparison.OrdinalIgnoreCase);
+                            continue;
+                        case "Количество применено:":
+                            structureApplied = $"{c[3]}".Trim().Equals("да", StringComparison.OrdinalIgnoreCase);
+                            continue;
+                        case "Сварка (общ):":
+                            looseWeld = $"{c[3]}".Trim();
+                            looseWeldType = $"{c[4]}".Trim();
+                            continue;
+                        case "Окраска (общ):":
+                            looseRal = $"{c[3]}".Trim();
+                            looseStructure = $"{c[4]}".Trim();
+                            continue;
+                    }
+
+                    if (kind != "Сборка" && kind != "Деталь") continue;
+
+                    string title = $"{c[3]}".Trim();
+                    if (title.Length == 0) continue;
+                    int count = Math.Max(1, (int)MainWindow.Parser($"{c[4]}"));
+                    int parentId = c.Length > 10 ? (int)MainWindow.Parser($"{c[10]}") : 0;
+
+                    if (kind == "Сборка")
+                    {
+                        int id = c.Length > 9 ? (int)MainWindow.Parser($"{c[9]}") : 0;
+                        var node = new Assembly { Title = title, Count = count };
+                        if (c.Length > 5) node.Weld = $"{c[5]}".Trim();
+                        if (c.Length > 6 && !string.IsNullOrWhiteSpace($"{c[6]}")) node.Type = $"{c[6]}".Trim();
+                        if (c.Length > 7) node.Ral = $"{c[7]}".Trim();
+                        if (c.Length > 8 && !string.IsNullOrWhiteSpace($"{c[8]}")) node.Structure = $"{c[8]}".Trim();
+                        if (c.Length > 11 && Guid.TryParse($"{c[11]}".Trim(), out Guid tid) && tid != Guid.Empty)
+                            node.TypeId = tid;
+
+                        if (id > 0) nodes[id] = node;
+                        if (parentId > 0 && nodes.TryGetValue(parentId, out Assembly? parent))
+                            parent.SubAssemblies.Add(node);
+                        else
+                            roots.Add(node);
+                    }
+                    else
+                    {
+                        if (parentId <= 0 || !nodes.TryGetValue(parentId, out Assembly? owner)) continue;
+                        if (owner.Particles.Any(p => p.Title == title)) continue;
+
+                        Part? source = MainWindow.M.Parts.FirstOrDefault(p => p.Title == title)
+                                    ?? MainWindow.M.BasketControls.Select(b => b.Basket).FirstOrDefault(p => p.Title == title);
+                        
+                        owner.Particles.Add(new Particle
+                        {
+                            Title = title,
+                            Count = count,
+                            ImageBytes = source?.ImageBytes,
+                            Mass = source?.Mass ?? 0,
+                            Square = source != null ? AssemblyWindow.GetGeometricSquare(source) : 0
+                        });
+                    }
+                }
+            }
+            finally { AssemblyWindow.A.EndBulkLoad(); }
+
+            if (roots.Count == 0) return;
+
+            AssemblyWindow.A.Assemblies.Clear();
+            foreach (Assembly root in roots) AssemblyWindow.A.Assemblies.Add(root);
+
+            AssemblyWindow.A.IsStructureMode = structureMode;
+            AssemblyWindow.A.StructureApplied = structureApplied;
+            AssemblyWindow.A.LooseWeld = looseWeld;
+            AssemblyWindow.A.LooseWeldType = string.IsNullOrWhiteSpace(looseWeldType) ? "одн" : looseWeldType;
+            AssemblyWindow.A.LooseRal = looseRal;
+            AssemblyWindow.A.LooseStructure = string.IsNullOrWhiteSpace(looseStructure) ? "глян" : looseStructure;
+            AssemblyWindow.A.KitCount = Math.Max(1, (int)MainWindow.Parser(CountText.Text));
+            AssemblyWindow.A.RefreshCurrentPartsUI();
+
+            MainWindow.M.StatusBegin($"Структура сборок восстановлена: {roots.Count} корневых узлов.",
+                MainWindow.StatusMessageType.Success);
         }
     }
 }

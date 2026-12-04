@@ -111,62 +111,78 @@ namespace Metal_Code
                             {
                                 var parts = MainWindow.M.Parts.Union(MainWindow.M.BasketControls.Select(b => b.Basket));
 
-                                // ⭐ 1. СЧИТАЕМ СТОИМОСТЬ СКРЫТЫХ НЕРАСПРЕДЕЛЕННЫХ ДЕТАЛЕЙ (ОБРАЗЦОВ)
+                                // 1. Стоимость скрытых нераспределенных деталей (образцов)
                                 float hiddenLooseTotal = MainWindow.M.LooseParts
                                     .Where(p => p.IsHiddenInOffer)
                                     .Sum(p => p.Price * p.Count);
 
-                                // ⭐ 2. СЧИТАЕМ ОБЩЕЕ КОЛИЧЕСТВО СБОРОК (В ШТУКАХ)
-                                // Так как LooseParts существуют только при наличии сборок, деления на ноль не будет.
+                                // 2. Надбавка распределяется ТОЛЬКО по корневым сборкам
                                 int totalAssemblyPieces = AssemblyWindow.A.Assemblies.Sum(a => a.Count);
                                 float assemblyAddition = totalAssemblyPieces > 0 ? hiddenLooseTotal / totalAssemblyPieces : 0;
 
-                                if (AssemblyWindow.A.Assemblies.Count > 0)
-                                    foreach (Assembly assembly in AssemblyWindow.A.Assemblies)
+                                // 3. Рекурсивный вывод всего дерева
+                                foreach (var (node, level) in AssemblyWindow.A.Assemblies.Flatten())
+                                {
+                                    bool isRoot = level == 0;
+                                    string indent = AssemblyTreeExtensions.Indent(level);
+
+                                    if (isRoot)
                                     {
-                                        // ⭐ 3. ПРИМЕНЯЕМ НАДБАВКУ К ЦЕНЕ СБОРКИ
-                                        float adjustedPrice = (float)Math.Ceiling(assembly.Price + assemblyAddition);
-                                        float adjustedTotal = adjustedPrice * assembly.Count;
+                                        // Корневая сборка — с ценой и суммой
+                                        float adjustedPrice = (float)Math.Ceiling(node.Price + assemblyAddition);
+                                        float adjustedTotal = adjustedPrice * node.Count;
                                         totalSum += adjustedTotal;
 
                                         table.Cell().ColumnSpan(3).Border(1).BorderColor(Colors.Black).Padding(4).AlignCenter().Text("");
-                                        table.Cell().Border(1).BorderColor(Colors.Black).Padding(4).AlignCenter().Text(assembly.Description ?? "").Bold();
+                                        table.Cell().Border(1).BorderColor(Colors.Black).Padding(4).AlignCenter().Text(node.Description ?? "").Bold();
                                         table.Cell().Border(1).BorderColor(Colors.Black).Padding(4).AlignCenter().Text($"{row}").Bold();
-                                        table.Cell().Border(1).BorderColor(Colors.Black).Padding(4).Text(Prefix(assembly.Title ?? "")).Bold();
-                                        table.Cell().Border(1).BorderColor(Colors.Black).Padding(4).AlignCenter().Text($"{assembly.Count}").Bold();
+                                        table.Cell().Border(1).BorderColor(Colors.Black).Padding(4).Text(Prefix(node.Title ?? "")).Bold();
+                                        table.Cell().Border(1).BorderColor(Colors.Black).Padding(4).AlignCenter().Text($"{node.Count}").Bold();
                                         table.Cell().Border(1).BorderColor(Colors.Black).Padding(4).AlignCenter().Text(adjustedPrice.ToString("N2")).Bold();
                                         table.Cell().Border(1).BorderColor(Colors.Black).Padding(4).AlignCenter().Text(adjustedTotal.ToString("N2")).Bold();
                                         row++;
-
-                                        for (int p = 0; p < assembly.Particles.Count; p++)
-                                        {
-                                            Particle particle = assembly.Particles[p];
-                                            Part? part = parts.FirstOrDefault(p => p.Title == particle.Title);
-
-                                            if (part?.IsHiddenInOffer == true) continue;
-
-                                            table.Cell().Border(1).BorderColor(Colors.Black).Padding(4).AlignCenter().Text(part?.Metal ?? "");
-                                            table.Cell().Border(1).BorderColor(Colors.Black).Padding(4).AlignCenter().Text(part?.Destiny > 0 ? part?.Destiny.ToString() ?? "" : "");
-                                            table.Cell().Border(1).BorderColor(Colors.Black).Padding(4).AlignCenter().Text(part?.Accuracy ?? "");
-                                            table.Cell().Border(1).BorderColor(Colors.Black).Padding(4).AlignCenter().Text(part?.Description ?? "");
-                                            table.Cell().Border(1).BorderColor(Colors.Black).Padding(4).AlignCenter().Text("");
-                                            table.Cell().Border(1).BorderColor(Colors.Black).Padding(4).Text(particle.Title ?? "");
-                                            table.Cell().Border(1).BorderColor(Colors.Black).Padding(4).AlignCenter().Text($"{particle.Count}");
-                                            table.Cell().Border(1).BorderColor(Colors.Black).Padding(4).AlignCenter().Text("");
-                                            table.Cell().Border(1).BorderColor(Colors.Black).Padding(4).AlignCenter().Text("");
-                                        }
+                                    }
+                                    else
+                                    {
+                                        // Подсборка — жирным с отступом, без цены (входит в цену родителя)
+                                        table.Cell().ColumnSpan(3).Border(1).BorderColor(Colors.Black).Padding(4).AlignCenter().Text("");
+                                        table.Cell().Border(1).BorderColor(Colors.Black).Padding(4).AlignCenter().Text(node.Description ?? "");
+                                        table.Cell().Border(1).BorderColor(Colors.Black).Padding(4).AlignCenter().Text("");
+                                        table.Cell().Border(1).BorderColor(Colors.Black).Padding(4)
+                                             .Text(indent + (node.Title ?? "")).SemiBold();
+                                        table.Cell().Border(1).BorderColor(Colors.Black).Padding(4).AlignCenter().Text($"{node.Count}");
+                                        table.Cell().Border(1).BorderColor(Colors.Black).Padding(4).AlignCenter().Text("");
+                                        table.Cell().Border(1).BorderColor(Colors.Black).Padding(4).AlignCenter().Text("");
                                     }
 
-                                // ⭐ 4. НЕРАСПРЕДЕЛЕННЫЕ ДЕТАЛИ (Выводим только видимые)
+                                    // Детали этого узла
+                                    foreach (Particle particle in node.Particles)
+                                    {
+                                        Part? part = parts.FirstOrDefault(p => p.Title == particle.Title);
+                                        if (part?.IsHiddenInOffer == true) continue;
+
+                                        string partIndent = AssemblyTreeExtensions.Indent(level + 1);
+
+                                        table.Cell().Border(1).BorderColor(Colors.Black).Padding(4).AlignCenter().Text(part?.Metal ?? "");
+                                        table.Cell().Border(1).BorderColor(Colors.Black).Padding(4).AlignCenter().Text(part?.Destiny > 0 ? part?.Destiny.ToString() ?? "" : "");
+                                        table.Cell().Border(1).BorderColor(Colors.Black).Padding(4).AlignCenter().Text(part?.Accuracy ?? "");
+                                        table.Cell().Border(1).BorderColor(Colors.Black).Padding(4).AlignCenter().Text(part?.Description ?? "");
+                                        table.Cell().Border(1).BorderColor(Colors.Black).Padding(4).AlignCenter().Text("");
+                                        table.Cell().Border(1).BorderColor(Colors.Black).Padding(4).Text(partIndent + (particle.Title ?? ""));
+                                        table.Cell().Border(1).BorderColor(Colors.Black).Padding(4).AlignCenter().Text($"{particle.Count}");
+                                        table.Cell().Border(1).BorderColor(Colors.Black).Padding(4).AlignCenter().Text("");
+                                        table.Cell().Border(1).BorderColor(Colors.Black).Padding(4).AlignCenter().Text("");
+                                    }
+                                }
+
+                                // 4. Нераспределенные детали (только видимые)
                                 var visibleLooseParts = MainWindow.M.LooseParts.Where(p => !p.IsHiddenInOffer).ToList();
                                 if (visibleLooseParts.Count > 0)
                                 {
                                     table.Cell().ColumnSpan(9).Border(1).BorderColor(Colors.Black).Padding(4).AlignCenter().Text("Дополнительные детали:").Bold();
-
                                     foreach (Part loosePart in visibleLooseParts)
                                     {
-                                        totalSum += loosePart.Total; // Цена видимых деталей не меняется
-
+                                        totalSum += loosePart.Total;
                                         table.Cell().Border(1).BorderColor(Colors.Black).Padding(4).AlignCenter().Text(loosePart.Metal ?? "");
                                         table.Cell().Border(1).BorderColor(Colors.Black).Padding(4).AlignCenter().Text(loosePart.Destiny > 0 ? loosePart.Destiny.ToString() : "");
                                         table.Cell().Border(1).BorderColor(Colors.Black).Padding(4).AlignCenter().Text(loosePart.Accuracy ?? "");

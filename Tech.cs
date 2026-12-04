@@ -6,6 +6,7 @@ using System.Data;
 using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Media;
@@ -21,12 +22,11 @@ namespace Metal_Code
         public List<TechItem> FoundItems = new();           //список найденных строк
         public List<TechItem> MissingDrawings = new();
         public IEnumerable<string> DirMaterials = null!;    //коллекция папок материалов
-
         public Tech(string path) { ExcelFile = path; }
 
         public string Run()
         {
-            System.Text.Encoding.RegisterProvider(System.Text.CodePagesEncodingProvider.Instance);
+            Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
 
             string notify = $"Не удается прочитать файл заявки";
 
@@ -38,7 +38,26 @@ namespace Metal_Code
                 DataSet result = reader.AsDataSet();
                 DataTable table = result.Tables[0];
 
+                // ⭐ Реквизиты для шапки списка ПКИ
+                if (result.Tables.Count > 1)
+                {
+                    var kp = result.Tables[1];
+                    if (kp.Rows.Count > 0) _order = Cell(kp.Rows[0], 1);
+                    if (kp.Rows.Count > 1) _customer = Cell(kp.Rows[1], 1);
+                    if (kp.Rows.Count > 2) _manager = Cell(kp.Rows[2], 1);
+                }
+
                 int countAssembly = 1;      //количество комплектов
+
+                // ⭐ Если количество уже пересчитано по структуре сборок ("Применить"),
+                // повторно на комплекты не умножаем — иначе ПКИ и детали задвоятся
+                var asmSheet = result.Tables.Cast<DataTable>().FirstOrDefault(t => t.TableName == "Сборки")
+                               ?? (result.Tables.Count > 2 ? result.Tables[2] : null);
+                if (asmSheet != null)
+                    foreach (DataRow r in asmSheet.Rows)
+                        if (Cell(r, 2) == "Количество применено:" && Cell(r, 3) == "да")
+                        { countAssembly = 1; break; }
+
                 if ($"{table.Rows[^1].ItemArray[5]}" == "Кол-во комплектов"
                     && $"{table.Rows[^1].ItemArray[6]}" is not null
                     && ((int)MainWindow.Parser($"{table.Rows[^1].ItemArray[6]}") > 0))
@@ -48,6 +67,25 @@ namespace Metal_Code
                 for (int i = 2; i < table.Rows.Count; i++)
                 {
                     if ($"{table.Rows[i].ItemArray[1]}" is null || $"{table.Rows[i].ItemArray[1]}" == "") continue;
+                    
+                    // ⭐ ПКИ не идут в производство, но собираются в отдельный список
+                    if (Cell(table.Rows[i], 13) == "да")
+                    {
+                        PurchasedItems.Add(new TechItem(
+                            $"{table.Rows[i].ItemArray[1]}",
+                            $"{table.Rows[i].ItemArray[2]}",
+                            $"{table.Rows[i].ItemArray[3]}",
+                            $"{table.Rows[i].ItemArray[4]}",
+                            $"{table.Rows[i].ItemArray[5]}",
+                            $"{(int)MainWindow.Parser($"{table.Rows[i].ItemArray[6]}") * countAssembly}",
+                            $"{table.Rows[i].ItemArray[7]}",
+                            $"{table.Rows[i].ItemArray[8]}",
+                            $"{table.Rows[i].ItemArray[9]}",
+                            $"{table.Rows[i].ItemArray[10]}",
+                            $"{table.Rows[i].ItemArray[11]}",
+                            $"{table.Rows[i].ItemArray[12]}"));
+                        continue;
+                    }
 
                     TechItem techItem = new(
                         $"{table.Rows[i].ItemArray[1]}",        //номер чертежа
@@ -158,9 +196,8 @@ namespace Metal_Code
                 MainWindow.M.TechItems = TechItems;
 
                 Create_DirectoriesForCut();     //создаем директории для резки
-
-                CopyReferenceModels();          // НОВОЕ: создаем папку "Справка" и копируем 3D-модели
-
+                CopyReferenceModels();          //оздаем папку "Справка" и копируем 3D-модели
+                CreatePurchasedList();          //создаем директорию для ПКИ
                 ClearDirectories();             //очищаем пустые папки
 
                 //создаем папку "КП" в директории заявки
@@ -169,6 +206,7 @@ namespace Metal_Code
             catch (Exception ex) { notify = ex.Message; }
 
             return $"Обработано {TechItems.Count} строк заявки." +
+                (PurchasedItems.Count > 0 ? $" ПКИ: {PurchasedItems.Count} поз." : "") +
                 (MissingDrawings.Count > 0 ? $" Без чертежей: {MissingDrawings.Count} (см. «Недостающие чертежи.xlsx»)." : "");
         }
 
@@ -537,6 +575,85 @@ namespace Metal_Code
                 catch (IOException) { /* папка занята — пропускаем */ }
             }
         }
+
+        public List<TechItem> PurchasedItems = new();   // покупные изделия (ПКИ) из заявки
+        private string _order = "", _customer = "", _manager = "";
+
+        private static string Cell(DataRow row, int index)
+            => index < row.ItemArray.Length ? $"{row.ItemArray[index]}".Trim() : "";
+
+        /// <summary>
+        /// Создаёт папку "ПКИ" в корне проекта и текстовый список покупных изделий.
+        /// Копирует туда же найденные в "ТЗ" спецификации/картинки по совпадению имён.
+        /// </summary>
+        private void CreatePurchasedList()
+        {
+            if (PurchasedItems.Count == 0) return;
+            string? baseDir = Path.GetDirectoryName(Path.GetDirectoryName(ExcelFile));
+            if (string.IsNullOrEmpty(baseDir)) return;
+
+            try
+            {
+                string dir = Path.Combine(baseDir, "ПКИ");
+                Directory.CreateDirectory(dir);
+
+                var sb = new StringBuilder();
+                sb.AppendLine("СПИСОК ПОКУПНЫХ ИЗДЕЛИЙ (ПКИ)");
+                if (_order.Length > 0) sb.AppendLine($"Заказ: {_order}");
+                if (_customer.Length > 0) sb.AppendLine($"Заказчик: {_customer}");
+                if (_manager.Length > 0) sb.AppendLine($"Менеджер: {_manager}");
+                sb.AppendLine($"Дата формирования: {DateTime.Now:dd.MM.yyyy HH:mm}");
+                sb.AppendLine(new string('-', 60));
+                sb.AppendLine();
+
+                for (int i = 0; i < PurchasedItems.Count; i++)
+                {
+                    TechItem item = PurchasedItems[i];
+                    string name = item.NumberName;
+                    if (!string.IsNullOrWhiteSpace(item.Sizes)) name += $" — {item.Sizes}";
+                    else if (!string.IsNullOrWhiteSpace(item.Profile)) name += $" — {item.Profile}";
+
+                    sb.AppendLine($"{i + 1}. {name} — {item.Count} шт");
+                    if (!string.IsNullOrWhiteSpace(item.Route))
+                        sb.AppendLine($"    Примечание: {item.Route}");
+                }
+
+                int totalPieces = PurchasedItems.Sum(p => int.TryParse(p.Count, out int c) ? c : 0);
+                sb.AppendLine();
+                sb.AppendLine(new string('-', 60));
+                sb.AppendLine($"Всего позиций: {PurchasedItems.Count}");
+                sb.AppendLine($"Всего штук: {totalPieces}");
+
+                // UTF-8 с BOM — чтобы кириллица корректно открывалась в Блокноте и Excel
+                File.WriteAllText(Path.Combine(dir, "Список ПКИ.txt"), sb.ToString(), new UTF8Encoding(true));
+
+                // Копируем спецификации/изображения ПКИ из папки "ТЗ", если они там есть
+                string? tzDir = Path.GetDirectoryName(ExcelFile);
+                if (!string.IsNullOrEmpty(tzDir) && Directory.Exists(tzDir))
+                {
+                    string[] extensions = { "pdf", "jpg", "jpeg", "png", "tif", "tiff" };
+                    foreach (TechItem item in PurchasedItems)
+                    {
+                        string clean = item.NumberName.Replace("\u00A0", " ").Trim().ToLower();
+                        if (clean.Length == 0) continue;
+
+                        foreach (string ext in extensions)
+                            foreach (string file in Directory.EnumerateFiles(tzDir, $"*.{ext}", SearchOption.TopDirectoryOnly))
+                            {
+                                string name = Path.GetFileNameWithoutExtension(file).Replace("\u00A0", " ").Trim().ToLower();
+                                if (!(name + " ").Contains(clean + " ")) continue;
+                                string dest = Path.Combine(dir, Path.GetFileName(file));
+                                if (!File.Exists(dest)) File.Copy(file, dest);
+                            }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                // не роняем обработку заявки из-за списка ПКИ
+                System.Diagnostics.Trace.WriteLine($"⚠️ Не удалось создать список ПКИ: {ex.Message}");
+            }
+        }
     }
 
 
@@ -678,6 +795,16 @@ namespace Metal_Code
                 return 1.0;
             }
         }
+
+        private bool _isPurchased;
+        /// Признак покупного изделия (ПКИ): не режется, закупается готовым и распределяется по сборкам
+        [Browsable(false)]
+        public bool IsPurchased
+        {
+            get => _isPurchased;
+            set { if (_isPurchased != value) { _isPurchased = value; OnPropertyChanged(); } }
+        }
+
 
         // === Конструкторы ===
 

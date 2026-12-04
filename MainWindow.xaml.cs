@@ -1703,12 +1703,15 @@ namespace Metal_Code
             AddDetail();
         }
 
-        public void ClearDetails()
+        public void ClearDetails(bool keepAssemblies = false)
         {
             while (DetailControls.Count > 0) DetailControls[^1].Remove();
             while (BasketControls.Count > 0) BasketControls[^1].Remove();
-            AssemblyWindow.A.Assemblies.Clear();
-            isAssemblyOffer = false;
+            if (!keepAssemblies)
+            {
+                AssemblyWindow.A.Assemblies.Clear();
+                isAssemblyOffer = false;
+            }
             Parts.Clear();
             InvalidatePartsData();
             InitializeFolderPresets();
@@ -1755,7 +1758,7 @@ namespace Metal_Code
         //-----------Добавление контрола покупного изделя----------//
         public List<BasketControl> BasketControls = new();
         private void AddBasket(object sender, RoutedEventArgs e) { AddBasket(new()); }
-        private void AddBasket(Part basket)
+        public void AddBasket(Part basket)
         {
             BasketControl bc = new(basket);
             BasketControls.Add(bc);
@@ -1792,11 +1795,8 @@ namespace Metal_Code
             // 2. Добавляем работы по сборкам и нераспределенным деталям
             if (AssemblyWindow.A.Assemblies.Count > 0)
             {
-                // Работы по сборкам
-                foreach (var assembly in AssemblyWindow.A.Assemblies)
-                    Result += (float)(assembly.WeldPrice + assembly.PaintPrice);
-
-                // Работы по нераспределенным деталям
+                foreach (var node in AssemblyWindow.A.AllNodes)
+                    Result += node.WeldPrice + node.PaintPrice;
                 Result += AssemblyWindow.A.LooseWeldPrice + AssemblyWindow.A.LoosePaintPrice;
             }
 
@@ -1918,7 +1918,7 @@ namespace Metal_Code
             PlaceholderPanel.Visibility = Visibility.Collapsed;
         }
 
-        private void InvalidatePartsData()
+        public void InvalidatePartsData()
         {
             if (PartsGrid.Visibility == Visibility.Visible)
             {
@@ -2178,7 +2178,7 @@ namespace Metal_Code
                 {
                     if (baskets.Contains(p))
                     {
-                        if (!p.IsFixed)
+                        if (!p.IsFixed && p.Price > 0)
                         {
                             p.FixedPrice = p.Price;
                             p.IsFixed = true;
@@ -2196,30 +2196,59 @@ namespace Metal_Code
             if (AssemblyWindow.A.Assemblies.Count > 0)
             {
                 AssemblyWindow.A.RefreshCurrentPartsUI();
-
-                foreach (Assembly assembly in AssemblyWindow.A.Assemblies)
-                {
-                    if (assembly.Particles.Count == 0)
-                    {
-                        assembly.Price = assembly.Total = 0;
-                        continue;
-                    }
-
-                    foreach (Particle particle in assembly.Particles)
-                    {
-                        Part? part = parts.FirstOrDefault(p => p.Title == particle.Title);
-                        if (part is not null)
-                            particle.Price = (float)(part.Price +
-                                (assembly.WeldPrice + assembly.PaintPrice)
-                                * Ratio * ((100 + BonusRatio) / 100)
-                                / assembly.Count / assembly.Particles.Sum(p => p.Count));
-                    }
-                    assembly.Price = (float)Math.Ceiling(assembly.Particles.Sum(p => p.Price * p.Count));
-                    assembly.Total = assembly.Price * assembly.Count;
-                }
-
+                float k = (float)(Ratio * ((100 + BonusRatio) / 100));
+                foreach (Assembly root in AssemblyWindow.A.Assemblies)
+                    PriceAssemblyRecursive(root, parts, k);
                 DistributeLoosePartsWorksPrices();
             }
+        }
+
+        /// Возвращает цену ОДНОЙ сборки узла, включая подсборки и собственные работы.
+        private float PriceAssemblyRecursive(Assembly a, IEnumerable<Part> parts, float k)
+        {
+            float unit = 0;
+            int ownPieces = a.Particles.Sum(p => p.Count);
+            int instances = AssemblyWindow.InstanceCount(a);
+            // работы узла на ОДНУ физическую сборку
+            float ownWorksPerUnit = instances > 0 ? (a.WeldPrice + a.PaintPrice) * k / instances : 0;
+
+            foreach (Particle p in a.Particles)
+            {
+                Part? part = parts.FirstOrDefault(x => x.Title == p.Title);
+                float basePrice = part?.Price ?? 0;   // уже с Ratio/бонусом
+                p.Price = basePrice + (ownPieces > 0 ? ownWorksPerUnit / ownPieces : 0);
+                unit += p.Price * p.Count;
+            }
+
+            foreach (Assembly sub in a.SubAssemblies)
+                unit += PriceAssemblyRecursive(sub, parts, k) * sub.Count;  // цена подсборки уже включает её работы
+
+            if (ownPieces == 0) unit += ownWorksPerUnit;   // работы узла без прямых деталей
+
+            a.Price = (float)Math.Ceiling(unit);
+            a.Total = a.Price * a.Count;
+            return a.Price;
+        }
+
+        // k = (float)(Ratio * ((100 + BonusRatio) / 100))
+        private float PriceAssembly(Assembly a, IEnumerable<Part> parts, float k)
+        {
+            float unit = 0;
+            foreach (var p in a.Particles)
+            {
+                var part = parts.FirstOrDefault(x => x.Title == p.Title);
+                if (part != null) p.Price = part.Price;   // цена детали уже с Ratio/бонусом
+                unit += p.Price * p.Count;
+            }
+            foreach (var sub in a.SubAssemblies)
+                unit += PriceAssembly(sub, parts, k) * sub.Count;  // цена подсборки УЖЕ включает её работы
+
+            if (a.Count > 0)
+                unit += (a.WeldPrice + a.PaintPrice) * k / a.Count; // собственные работы узла — ровно один раз
+
+            a.Price = (float)Math.Ceiling(unit);
+            a.Total = a.Price * a.Count;
+            return a.Price;
         }
 
         /// <summary>
@@ -3721,6 +3750,7 @@ namespace Metal_Code
 
                 Comment = Comment.Text,
                 Note = OfferNote.Text,
+                IsStructureMode = AssemblyWindow.A.IsStructureMode,
             };
 
             ProductModel.Product = product;
@@ -3925,6 +3955,7 @@ namespace Metal_Code
                     LooseStructure = ProductModel.Product.LooseStructure
                 };
             }
+            AssemblyWindow.A.IsStructureMode = ProductModel.Product.IsStructureMode;
 
             SettingsToggle.IsChecked = HasDelivery == true;
         }
@@ -4103,59 +4134,65 @@ namespace Metal_Code
 
             if (isAssemblyOffer)
             {
-                // ⭐ 1. МАТЕМАТИКА РАЗМАЗЫВАНИЯ СКРЫТЫХ ДЕТАЛЕЙ НА СБОРКИ
                 float hiddenLooseTotal = LooseParts.Where(p => p.IsHiddenInOffer).Sum(p => p.Price * p.Count);
                 int totalAssemblyPieces = AssemblyWindow.A.Assemblies.Sum(a => a.Count);
                 float assemblyAddition = totalAssemblyPieces > 0 ? hiddenLooseTotal / totalAssemblyPieces : 0;
 
                 if (AssemblyWindow.A.Assemblies.Count > 0)
                 {
-                    foreach (Assembly assembly in AssemblyWindow.A.Assemblies)
+                    foreach (var (node, level) in AssemblyWindow.A.Assemblies.Flatten())
                     {
-                        if (assembly.Particles.Count == 0) continue;
-                        int rowAssembly = row;
+                        bool isRoot = level == 0;
+                        string indent = AssemblyTreeExtensions.Indent(level);
+                        int rowNode = row;
+
+                        if (isRoot)
+                        {
+                            float adjustedPrice = (float)Math.Ceiling(node.Price + assemblyAddition);
+                            worksheet.Cells[rowNode, 4].Value = node.Description;
+                            worksheet.Cells[rowNode, 5].Value = node.Title;
+                            worksheet.Cells[rowNode, 6].Value = node.Count;
+                            worksheet.Cells[rowNode, 7].Value = adjustedPrice;
+                            worksheet.Cells[rowNode, 8].Value = adjustedPrice * node.Count;
+                            worksheet.Row(rowNode).Style.Font.Bold = true;
+                        }
+                        else
+                        {
+                            worksheet.Cells[rowNode, 4].Value = node.Description;
+                            worksheet.Cells[rowNode, 5].Value = indent + node.Title;
+                            worksheet.Cells[rowNode, 6].Value = node.Count;
+                            worksheet.Cells[rowNode, 5, rowNode, 6].Style.Font.Bold = true;
+                            worksheet.Cells[rowNode, 5].Style.Indent = level;   // визуальный отступ Excel
+                        }
                         row++;
 
-                        foreach (Particle particle in assembly.Particles)
+                        // Детали узла
+                        foreach (Particle particle in node.Particles)
                         {
                             if (particle.Count <= 0) continue;
                             Part? part = Parts.FirstOrDefault(p => p.Title == particle.Title)
                                       ?? BasketControls.Select(b => b.Basket).FirstOrDefault(p => p.Title == particle.Title);
-                            if (part is not null)
-                            {
-                                if (part.IsHiddenInOffer) continue; // Пропускаем скрытые детали в составе
+                            if (part is null || part.IsHiddenInOffer) continue;
 
-                                worksheet.Cells[row, 1].Value = part.Metal;
-                                worksheet.Cells[row, 2].Value = part.Destiny > 0 ? part.Destiny : "";
-                                worksheet.Cells[row, 3].Value = part.Accuracy;
-                                worksheet.Cells[row, 4].Value = part.Description;
-                                worksheet.Cells[row, 5].Value = particle.Title;
-                                worksheet.Cells[row, 6].Value = particle.Count;
-                                row++;
-                            }
+                            worksheet.Cells[row, 1].Value = part.Metal;
+                            worksheet.Cells[row, 2].Value = part.Destiny > 0 ? part.Destiny : "";
+                            worksheet.Cells[row, 3].Value = part.Accuracy;
+                            worksheet.Cells[row, 4].Value = part.Description;
+                            worksheet.Cells[row, 5].Value = indent + "   " + particle.Title;
+                            worksheet.Cells[row, 5].Style.Indent = level + 1;
+                            worksheet.Cells[row, 6].Value = particle.Count;
+                            row++;
                         }
-
-                        // ⭐ 2. ПРИМЕНЯЕМ НАДБАВКУ К ЦЕНЕ СБОРКИ
-                        float adjustedPrice = (float)Math.Ceiling(assembly.Price + assemblyAddition);
-                        float adjustedTotal = adjustedPrice * assembly.Count;
-
-                        worksheet.Cells[rowAssembly, 4].Value = assembly.Description;
-                        worksheet.Cells[rowAssembly, 5].Value = assembly.Title;
-                        worksheet.Cells[rowAssembly, 6].Value = assembly.Count;
-                        worksheet.Cells[rowAssembly, 7].Value = adjustedPrice;
-                        worksheet.Cells[rowAssembly, 8].Value = adjustedTotal;
-                        worksheet.Row(rowAssembly).Style.Font.Bold = true;
                     }
                 }
 
-                // ⭐ 3. НЕРАСПРЕДЕЛЕННЫЕ ДЕТАЛИ (Только видимые)
+                // Нераспределенные детали — без изменений
                 var visibleLooseParts = LooseParts.Where(p => !p.IsHiddenInOffer).ToList();
                 if (visibleLooseParts.Count > 0)
                 {
                     worksheet.Cells[row, 5].Value = "Дополнительные детали:";
                     worksheet.Cells[row, 5].Style.Font.Bold = true;
                     row++;
-
                     DataTable loosePartsTable = ToDataTable(new ObservableCollection<Part>(visibleLooseParts));
                     worksheet.Cells[row, 1].LoadFromDataTable(loosePartsTable, false);
                     row += loosePartsTable.Rows.Count;
@@ -4286,6 +4323,8 @@ namespace Metal_Code
 
                 if (cell.Value == null || $"{cell.Value}" == "Дополнительные детали:") continue;
                 else if ($"{cell.Value}" == "Покупные изделия:") break;
+                // ⭐ Пропускаем узлы дерева (подсборки начинаются с маркера отступа)
+                if ($"{cell.Value}".StartsWith("–")) continue;
 
                 string? value = cell.Value.ToString();
 
@@ -4876,24 +4915,25 @@ namespace Metal_Code
             if (isAssemblyOffer && AssemblyWindow.A.Assemblies.Count > 0)
             {
                 int rowAssembly = 2;
-
-                foreach (Assembly assembly in AssemblyWindow.A.Assemblies)
+                foreach (var (node, level) in AssemblyWindow.A.Assemblies.Flatten())
                 {
-                    scoresheet.Cells[rowAssembly, 8].Value = Math.Round(assembly.WeldPrice / assembly.Count, 2);    //стоимость сварки
-                    scoresheet.Cells[rowAssembly, 9].Value = Math.Round(assembly.PaintPrice / assembly.Count, 2);   //стоимость окраски
-                    scoresheet.Cells[rowAssembly, 23].Value = Math.Round(assembly.Square, 2);                       //площадь покрытия
-                    scoresheet.Cells[rowAssembly, 24].Value = $"{assembly.Ral} {assembly.Structure}";               //цвет
+                    int instances = AssemblyWindow.InstanceCount(node);   // произведение Count по пути
+                    scoresheet.Cells[rowAssembly, 8].Value = instances > 0 ? Math.Round(node.WeldPrice / instances, 2) : 0;
+                    scoresheet.Cells[rowAssembly, 9].Value = instances > 0 ? Math.Round(node.PaintPrice / instances, 2) : 0;
+                    scoresheet.Cells[rowAssembly, 23].Value = Math.Round(node.Square, 2);
+                    scoresheet.Cells[rowAssembly, 24].Value = $"{node.Ral} {node.Structure}";
                     scoresheet.Cells[rowAssembly, 25].Value = "П";
-                    rowAssembly += assembly.Particles.Count + 1;
+                    rowAssembly += node.Particles.Count + 1;
 
-                    //если список работ еще не содержит сварку, создаем такую запись, иначе просто добавляем стоимость
-                    if (!TempWorksDict.ContainsKey("Сварка")) TempWorksDict["Сварка"] = assembly.WeldPrice;
-                    else TempWorksDict["Сварка"] += assembly.WeldPrice;
+                    if (!TempWorksDict.ContainsKey("Сварка")) TempWorksDict["Сварка"] = node.WeldPrice;
+                    else TempWorksDict["Сварка"] += node.WeldPrice;
 
-                    //если список работ еще не содержит окраску в этот цвет, создаем такую запись, иначе просто добавляем стоимость
-                    if (!TempWorksDict.ContainsKey($"Окраска в {assembly.Ral} {assembly.Structure}"))
-                        TempWorksDict[$"Окраска в {assembly.Ral} {assembly.Structure}"] = assembly.PaintPrice;
-                    else TempWorksDict[$"Окраска в {assembly.Ral} {assembly.Structure}"] += assembly.PaintPrice;
+                    string paintKey = $"Окраска в {node.Ral} {node.Structure}";
+                    if (!string.IsNullOrEmpty(node.Ral))
+                    {
+                        if (!TempWorksDict.ContainsKey(paintKey)) TempWorksDict[paintKey] = node.PaintPrice;
+                        else TempWorksDict[paintKey] += node.PaintPrice;
+                    }
                 }
 
                 if (LooseParts.Count > 0)
@@ -5424,7 +5464,7 @@ namespace Metal_Code
 
             if (isAssemblyOffer && AssemblyWindow.A.Assemblies.Count > 0)
             {
-                foreach (Assembly assembly in AssemblyWindow.A.Assemblies)
+                foreach (var (assembly, _) in AssemblyWindow.A.Assemblies.Flatten())
                 {
                     if (assembly.WeldPrice == 0 && assembly.PaintPrice == 0) continue;
 
@@ -5553,12 +5593,11 @@ namespace Metal_Code
 
                         if (isAssemblyOffer && AssemblyWindow.A.Assemblies.Count > 0)
                         {
-                            foreach (Assembly assembly in AssemblyWindow.A.Assemblies)
+                            foreach (var (assembly, _) in AssemblyWindow.A.Assemblies.Flatten())
                             {
-                                //если в столбце "цвет" не пусто, и данная окраска соответствует по RAL, считаем кол-во и площадь таких деталей
                                 if ($"{key}".Trim() == $"Окраска в {assembly.Ral} {assembly.Structure}".Trim())
                                 {
-                                    _count += assembly.Count;
+                                    _count += AssemblyWindow.InstanceCount(assembly);
                                     _square += assembly.TotalSquare;
                                 }
                             }
@@ -6407,60 +6446,58 @@ namespace Metal_Code
                 }
 
                 int number = 1, row = 3;
-                ExcelRange assemblyRange;
                 var collect = Parts.Union(BasketControls.Select(p => p.Basket));
 
-                foreach (Assembly assembly in AssemblyWindow.A.Assemblies)
+                foreach (var (node, level) in AssemblyWindow.A.Assemblies.Flatten())
                 {
                     row++;
+                    string indent = AssemblyTreeExtensions.Indent(level);
+                    int rowStart = row;
 
-                    assemblysheet.Cells[row, 1].Value = number;
-                    assemblysheet.Cells[row, 3].Value = assembly.Title;
-                    assemblysheet.Cells[row, 4].Value = assembly.Description;
-                    assemblysheet.Cells[row, 5].Value = assembly.Count;
+                    assemblysheet.Cells[row, 1].Value = level == 0 ? number : (object)"";
+                    assemblysheet.Cells[row, 3].Value = indent + node.Title;
+                    assemblysheet.Cells[row, 3].Style.Indent = level;
+                    assemblysheet.Cells[row, 4].Value = node.Description;
+                    assemblysheet.Cells[row, 5].Value = node.Count;
                     assemblysheet.Row(row).Style.Font.Bold = true;
+                    if (level == 0) number++;
+                    row++;
 
-                    number++; row++;
-
-                    for (int p = 0; p < assembly.Particles.Count; p++)
+                    foreach (Particle particle in node.Particles)
                     {
-                        Particle particle = assembly.Particles[p];
                         Part? part = collect.FirstOrDefault(p => p.Title == particle.Title);
-
                         if (part is not null)
                         {
-                            byte[]? bytes = part.ImageBytes;  //получаем изображение детали, если оно есть
+                            byte[]? bytes = part.ImageBytes;
                             if (bytes is not null)
                             {
                                 Stream? stream = new MemoryStream(bytes);
-                                string uniqueName = $"Image_{Guid.NewGuid().ToString("N")[..8]}"; // короткий уникальный ID
+                                string uniqueName = $"Image_{Guid.NewGuid().ToString("N")[..8]}";
                                 ExcelPicture pic = assemblysheet.Drawings.AddPicture(uniqueName, stream);
-                                assemblysheet.Row(row).Height = 32;    //увеличиваем высоту строки, чтобы вмещалось изображение
+                                assemblysheet.Row(row).Height = 32;
                                 pic.SetSize(32, 32);
-                                pic.SetPosition(row - 1, 5, 1, 5);     //для изображений индекс начинается от нуля (0), для ячеек - от единицы (1)
+                                pic.SetPosition(row - 1, 5, 1, 5);
                             }
-                            assemblysheet.Cells[row, 3].Value = particle.Title;
+                            assemblysheet.Cells[row, 3].Value = indent + "   " + particle.Title;
+                            assemblysheet.Cells[row, 3].Style.Indent = level + 1;
                             assemblysheet.Cells[row, 4].Value = part.Description;
-
-                            //строки с трубами выделяем бледно-розовым цветом
-                            if (part.Description != null && (part.Description.Contains('Т') || part.Description.Contains("ЛП"))) assemblysheet.Cells[row, 1, row, 9].Style.Fill.SetBackground(System.Drawing.Color.Linen);
-
+                            if (part.Description != null && (part.Description.Contains('Т') || part.Description.Contains("ЛП")))
+                                assemblysheet.Cells[row, 1, row, 9].Style.Fill.SetBackground(System.Drawing.Color.Linen);
                             assemblysheet.Cells[row, 5].Value = particle.Count;
                             assemblysheet.Cells[row, 5].Style.Font.Bold = true;
                             assemblysheet.Cells[row, 5].Style.Font.Color.SetColor(System.Drawing.Color.Red);
-
                             assemblysheet.Cells[row, 6].Value = part.Accuracy;
                             assemblysheet.Cells[row, 7].Value = Math.Ceiling(part.Mass);
                             assemblysheet.Cells[row, 8].Value = part.Metal;
                             assemblysheet.Cells[row, 9].Value = part.Destiny;
                         }
-
                         row++;
                     }
 
+                    // Рамка вокруг каждого узла с его деталями
                     assemblysheet.Cells[row, 1, row, 9].Merge = true;
-                    assemblyRange = assemblysheet.Cells[row - assembly.Particles.Count - 1, 1, row, 9];
-                    assemblyRange.Style.Border.BorderAround(ExcelBorderStyle.Medium);
+                    var nodeRange = assemblysheet.Cells[rowStart, 1, row, 9];
+                    nodeRange.Style.Border.BorderAround(level == 0 ? ExcelBorderStyle.Medium : ExcelBorderStyle.Thin);
                 }
 
                 assemblysheet.Cells[row + 2, 1].Value = "Зачистка деталей";
@@ -9675,6 +9712,10 @@ namespace Metal_Code
             WindowGrid.Children.RemoveAt(0);
             RequestControl = null;
             IsRequest = false;
+
+            // виртуальные ПКИ заявки не должны оставаться в расчёте,
+            // если пользователь вышел из режима заявки без предварительного расчёта
+            while (BasketControls.Count > 0) BasketControls[^1].Remove();
         }
 
 
@@ -10203,27 +10244,116 @@ namespace Metal_Code
                 }
         }
 
+
         //------------Управление сборками------------------------//
         private void ShowAssemblyWindow(object sender, RoutedEventArgs e)
         {
-            // Объединяем обычные детали и ПКИ (Basket наследуется от Part)
-            var allItems = Parts.Union(BasketControls.Select(b => b.Basket)).ToList();
+            if (RequestControl != null)
+            {
+                StatusBegin("В режиме заявки используйте кнопку «Сборки / количество».", StatusMessageType.Warning);
+                return;
+            }
 
+            var allItems = Parts.Union(BasketControls.Select(b => b.Basket)).ToList();
             if (allItems.Count == 0)
             {
-                StatusBegin($"Нет деталей или ПКИ для добавления в сборку!", StatusMessageType.Error);
+                StatusBegin("Нет деталей или ПКИ для добавления в сборку!", StatusMessageType.Error);
                 return;
+            }
+
+            // ⭐ Предлагаем восстановить структуру из заявки, если дерево пустое
+            if (AssemblyWindow.A.Assemblies.Count == 0 && Parts.Count > 0)
+            {
+                var answer = MessageBox.Show(
+                    "Дерево сборок пустое.\n\n" +
+                    "Загрузить заявку (Заявка.xlsx) и восстановить структуру сборок,\n" +
+                    "сопоставив её детали с нарезанными деталями из раскладок?",
+                    "Восстановление структуры сборок",
+                    MessageBoxButton.YesNo, MessageBoxImage.Question);
+                if (answer == MessageBoxResult.Yes)
+                    TryImportAssembliesFromRequest();
             }
 
             AssemblyWindow.A.CurrentBaskets.Clear();
             foreach (var basket in BasketControls.Select(b => b.Basket))
                 AssemblyWindow.A.CurrentBaskets.Add(basket);
 
+            AssemblyWindow.A.IsStructureMode = false;   // в расчёте количество — вход, а не выход
             AssemblyWindow.A.RefreshCurrentPartsUI();
-
-            // Показываем окно
             AssemblyWindow.A.Show();
         }
+
+        /// Выбор файла заявки и запуск импорта структуры.
+        public void TryImportAssembliesFromRequest()
+        {
+            var dlg = new Microsoft.Win32.OpenFileDialog
+            {
+                Title = "Выберите заявку со структурой сборок",
+                Filter = "Заявка Excel (*.xlsx)|*.xlsx|Все файлы (*.*)|*.*",
+                InitialDirectory = string.IsNullOrEmpty(lastInputDirectory) ? null : lastInputDirectory
+            };
+            if (dlg.ShowDialog() != true) return;
+            lastInputDirectory = Path.GetDirectoryName(dlg.FileName) ?? lastInputDirectory;
+            ImportAssembliesFromRequest(dlg.FileName);
+        }
+
+        /// Импорт дерева сборок из заявки в режиме расчёта (по именам нарезанных деталей).
+        public void ImportAssembliesFromRequest(string path)
+        {
+            try
+            {
+                var model = AssemblySheetIO.Read(path);
+                if (model == null || model.Roots.Count == 0)
+                {
+                    StatusBegin("В заявке не найден лист «Сборки» со структурой. Возможно, файл сохранён старой версией.",
+                        StatusMessageType.Warning);
+                    return;
+                }
+
+                var sources = Parts.Union(BasketControls.Select(b => b.Basket)).ToList();
+                var preview = new AssemblyImportWindow(model, sources) { Owner = this };
+                if (preview.ShowDialog() != true) return;
+
+                var roots = preview.BuildResult(out int skipped);
+
+                AssemblyWindow.A.BeginBulkLoad();
+                try
+                {
+                    AssemblyWindow.A.Assemblies.Clear();
+                    foreach (var root in roots) AssemblyWindow.A.Assemblies.Add(root);
+                    AssemblyWindow.A.LooseWeld = model.LooseWeld;
+                    AssemblyWindow.A.LooseWeldType = string.IsNullOrWhiteSpace(model.LooseWeldType) ? "одн" : model.LooseWeldType;
+                    AssemblyWindow.A.LooseRal = model.LooseRal;
+                    AssemblyWindow.A.LooseStructure = string.IsNullOrWhiteSpace(model.LooseStructure) ? "глян" : model.LooseStructure;
+                }
+                finally { AssemblyWindow.A.EndBulkLoad(); }
+
+                AssemblyWindow.A.IsStructureMode = false;
+                AssemblyWindow.A.StructureApplied = false;
+                isAssemblyOffer = AssemblyWindow.A.Assemblies.Count > 0;
+
+                // Количество изделий уже учтено в корневых сборках — глобальный множитель должен быть 1
+                if (Count > 1)
+                {
+                    SetCount(1);
+                    StatusBegin("Глобальное «Количество» сброшено до 1: число изделий задано в корневых сборках.",
+                        StatusMessageType.Warning);
+                }
+
+                AssemblyWindow.A.RefreshCurrentPartsUI();
+                UpdatePricePart();
+
+                string msg = $"Структура восстановлена: {roots.Count} корневых узлов";
+                if (skipped > 0) msg += $", пропущено несопоставленных позиций: {skipped}";
+                StatusBegin(msg + ". Проверьте сборки перед сохранением.",
+                    skipped > 0 ? StatusMessageType.Warning : StatusMessageType.Success);
+            }
+            catch (Exception ex)
+            {
+                StatusBegin($"Ошибка импорта структуры: {ex.Message}", StatusMessageType.Error);
+            }
+        }
+
 
         //------------Запуск в производство----------------------//
         private async void LaunchToWork(object sender, RoutedEventArgs e)
@@ -10882,23 +11012,23 @@ namespace Metal_Code
             return (float)Math.Ceiling(servicesPrice);
         }
 
-        public float GetWeldAssembly()      //метод получения стоимости сварки из сборок
+        public float GetWeldAssembly()
         {
             float weldAssembly = 0;
             if (AssemblyWindow.A.Assemblies.Count > 0)
             {
-                foreach (var assembly in AssemblyWindow.A.Assemblies) weldAssembly += assembly.WeldPrice;
+                foreach (var node in AssemblyWindow.A.AllNodes) weldAssembly += node.WeldPrice;
                 weldAssembly += AssemblyWindow.A.LooseWeldPrice;
             }
             return (float)Math.Ceiling(weldAssembly);
         }
 
-        public float GetPaintAssembly()     //метод получения стоимости окраски из сборок
+        public float GetPaintAssembly()
         {
             float paintAssembly = 0;
             if (AssemblyWindow.A.Assemblies.Count > 0)
             {
-                foreach (var assembly in AssemblyWindow.A.Assemblies) paintAssembly += assembly.PaintPrice;
+                foreach (var node in AssemblyWindow.A.AllNodes) paintAssembly += node.PaintPrice;
                 paintAssembly += AssemblyWindow.A.LoosePaintPrice;
             }
             return (float)Math.Ceiling(paintAssembly);
@@ -11015,12 +11145,15 @@ namespace Metal_Code
             };
         }
 
-        public static float Parser(string data)                         //обёртка для парсинга float-значений
+        public static float Parser(string? data)   // обёртка для парсинга float-значений
         {
-            //если число одновременно содержит и запятую, и точку - удаляем запятую
+            // null / пустая строка / пробелы — это не число, возвращаем 0 без исключения
+            if (string.IsNullOrWhiteSpace(data)) return 0;
+
+            // если число одновременно содержит и запятую, и точку - удаляем запятую
             if (data.Contains(',') && data.Contains('.')) data = data.Replace(",", "");
 
-            //если есть запятая в строке, заменяем ее на точку, и парсим строку в число
+            // если есть запятая в строке, заменяем ее на точку, и парсим строку в число
             if (float.TryParse(data.Replace(',', '.'), NumberStyles.Float | NumberStyles.AllowThousands,
                 CultureInfo.InvariantCulture, out float f)) return f;
             else return 0;
@@ -11061,8 +11194,6 @@ namespace Metal_Code
             using var stm = File.Create(fileName);
             bitmapEncoder.Save(stm);
         }
-
-        private double? _partsStackExpandedHeight = null;
 
         private void OnDetailsToggleClick(object sender, RoutedEventArgs e)
         {

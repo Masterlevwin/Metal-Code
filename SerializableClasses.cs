@@ -31,6 +31,9 @@ namespace Metal_Code
         public bool HasAssembly = false;        //это поле сохраняет ссылку на экспресс-изготовление
 
         [OptionalField]
+        public bool IsStructureMode = false;   // количество считается от структуры
+
+        [OptionalField]
         public string Comment = "";
 
         [OptionalField]
@@ -62,6 +65,31 @@ namespace Metal_Code
 
         public ObservableCollection<Detail> Details { get; set; } = new();
         public Product() { }
+    }
+
+    /// Строка ведомости деталей
+    public class BomRow
+    {
+        public string Title { get; set; } = "";
+        public string Metal { get; set; } = "";
+        public int Total { get; set; }        // всего по структуре
+        public int InRequest { get; set; }    // номинал из заявки
+        public int Delta => Total - InRequest;
+        public float Mass { get; set; }       // общая масса, кг
+        public bool IsLoose { get; set; }     // вне сборок (штучная)
+        public bool IsMissing { get; set; }   // есть в дереве, нет в заявке
+    }
+
+    /// Тип узла в палитре подсборок
+    public class NodeTypeItem
+    {
+        public Guid TypeId { get; set; }
+        public string Title { get; set; } = "";
+        public int Level { get; set; }
+        public int UsageCount { get; set; }
+        public string UsageBadge => $"×{UsageCount}";
+        public string LevelBadge => $"ур.{Level}";
+        public string ShortId => TypeId == Guid.Empty ? "—" : TypeId.ToString("N")[..6].ToUpperInvariant();
     }
 
     [Serializable]
@@ -401,6 +429,32 @@ namespace Metal_Code
             }
         }
 
+        [NonSerialized]
+        private Assembly? _owner;
+
+        public Assembly? Owner => _owner;
+
+        public void SetOwner(Assembly? owner)
+        {
+            if (ReferenceEquals(_owner, owner)) return;
+            _owner = owner;
+            OnPropertyChanged(nameof(Owner));
+            OnPropertyChanged(nameof(Level));
+            OnPropertyChanged(nameof(TotalCount));
+        }
+
+        [IgnoreDataMember]
+        public int Level => _owner?.Level ?? 0;
+
+        public void NotifyTotalsChanged()
+        {
+            OnPropertyChanged(nameof(TotalCount));
+            OnPropertyChanged(nameof(Level));
+        }
+
+        [IgnoreDataMember]
+        public int TotalCount => Count * (Owner?.InstanceCount ?? 0);
+
         public Particle() { }
     }
 
@@ -421,6 +475,7 @@ namespace Metal_Code
                 {
                     title = value;
                     OnPropertyChanged(nameof(Title));
+                    AssemblyWindow.A?.OnNodeChanged(this);
                 }
             }
         }
@@ -435,8 +490,18 @@ namespace Metal_Code
                 {
                     count = value;
                     OnPropertyChanged(nameof(Count));
+                    OnPropertyChanged(nameof(TotalCount));
+                    foreach (var sub in SubAssemblies) sub.NotifyMultiplierChanged();
+                    foreach (var p in Particles) p.NotifyTotalsChanged();
                 }
             }
+        }
+
+        public void NotifyMultiplierChanged()
+        {
+            OnPropertyChanged(nameof(TotalCount));
+            foreach (var sub in SubAssemblies) sub.NotifyMultiplierChanged();
+            foreach (var p in Particles) p.NotifyTotalsChanged();
         }
 
         public float Price { get; set; } = 0;
@@ -469,7 +534,7 @@ namespace Metal_Code
                 {
                     weld = value;
                     OnPropertyChanged(nameof(Weld));
-                    AssemblyWindow.A.Set_WorksPrice();
+                    AssemblyWindow.A?.OnNodeChanged(this);
                 }
             }
         }
@@ -485,7 +550,7 @@ namespace Metal_Code
                 {
                     type = value;
                     OnPropertyChanged(nameof(Type));
-                    AssemblyWindow.A.Set_WorksPrice();
+                    AssemblyWindow.A?.OnNodeChanged(this);
                 }
             }
         }
@@ -501,7 +566,7 @@ namespace Metal_Code
                 {
                     ral = value;
                     OnPropertyChanged(nameof(Ral));
-                    AssemblyWindow.A.Set_WorksPrice();
+                    AssemblyWindow.A?.OnNodeChanged(this);
                 }
             }
         }
@@ -517,6 +582,7 @@ namespace Metal_Code
                 {
                     structure = value;
                     OnPropertyChanged(nameof(Structure));
+                    AssemblyWindow.A?.OnNodeChanged(this);
                 }
             }
         }
@@ -623,7 +689,183 @@ namespace Metal_Code
         [OptionalField]
         public ObservableCollection<Part> Baskets = new();
 
-        public Assembly() { }
+        //-----Новые поля для логики подсборок-----//
+        [OptionalField]
+        public ObservableCollection<Assembly> SubAssemblies = new();
+
+        [OptionalField]
+        private Guid _typeId = Guid.Empty;
+        [IgnoreDataMember]
+        public Guid TypeId
+        {
+            get => _typeId;
+            set
+            {
+                if (_typeId != value)
+                {
+                    _typeId = value;
+                    OnPropertyChanged(nameof(TypeId));
+                    OnPropertyChanged(nameof(ShortId));
+                }
+            }
+        }
+
+        /// Короткий идентификатор типа для UI (дерево + палитра)
+        [IgnoreDataMember]
+        public string ShortId => _typeId == Guid.Empty
+            ? "—"
+            : _typeId.ToString("N").Substring(0, 6).ToUpperInvariant();
+
+        [IgnoreDataMember]
+        public int InstanceCount
+        {
+            get
+            {
+                int m = Count, guard = 0;
+                for (var p = Parent; p != null && guard < 64; p = p.Parent, guard++) m *= p.Count;
+                return m;
+            }
+        }
+
+        [IgnoreDataMember]
+        public int TotalCount => InstanceCount;   // «всего в заказе» для UI
+
+        [IgnoreDataMember]
+        public int ChildrenCount => Particles.Count + SubAssemblies.Count;
+
+        // ===== Assembly: навигация БЕЗ публичного сеттера =====
+        [NonSerialized]
+        private Assembly? _parent;
+
+        /// Только чтение — DataContractJsonSerializer такие свойства пропускает.
+        public Assembly? Parent => _parent;
+
+        /// Установка родителя в обход сериализатора (вызывается из RebuildParentLinks / HookCollections).
+        public void SetParent(Assembly? parent)
+        {
+            if (ReferenceEquals(_parent, parent)) return;
+            _parent = parent;
+            OnPropertyChanged(nameof(Parent));
+            OnPropertyChanged(nameof(IsRoot));
+            NotifyHierarchyChanged();
+        }
+
+        [IgnoreDataMember]
+        public bool IsRoot => _parent == null;
+
+        [IgnoreDataMember]
+        public int Level
+        {
+            get
+            {
+                int l = 0, guard = 0;
+                for (var p = _parent; p != null && guard < 64; p = p.Parent, guard++) l++;
+                return l;
+            }
+        }
+
+        [IgnoreDataMember]
+        public string PathLabel
+        {
+            get
+            {
+                var names = new List<string>();
+                var n = this;
+                int guard = 0;
+                while (n != null && guard < 64)
+                {
+                    names.Add(string.IsNullOrWhiteSpace(n.Title) ? "без имени" : n.Title);
+                    n = n.Parent;
+                    guard++;
+                }
+                names.Reverse();
+                return string.Join(" / ", names);
+            }
+        }
+
+        public void NotifyHierarchyChanged()
+        {
+            OnPropertyChanged(nameof(Level));
+            OnPropertyChanged(nameof(PathLabel));
+            OnPropertyChanged(nameof(TotalCount));
+            foreach (var s in SubAssemblies) s.NotifyHierarchyChanged();
+            foreach (var p in Particles) p.NotifyTotalsChanged();
+        }
+
+        // Единая лента детей для TreeView: сначала подсборки, потом детали
+        [IgnoreDataMember]
+        public IEnumerable<object> Children
+        {
+            get
+            {
+                foreach (var sub in SubAssemblies) yield return sub;
+                foreach (var p in Particles) yield return p;
+            }
+        }
+
+        public Assembly() => HookCollections();
+
+        private void HookCollections()
+        {
+            Particles.CollectionChanged += (_, e) =>
+            {
+                if (e.NewItems != null) foreach (Particle p in e.NewItems) p.SetOwner(this);
+                OnPropertyChanged(nameof(Children));
+                OnPropertyChanged(nameof(ChildrenCount));
+            };
+            SubAssemblies.CollectionChanged += (_, e) =>
+            {
+                if (e.NewItems != null) foreach (Assembly s in e.NewItems) s.SetParent(this);
+                OnPropertyChanged(nameof(Children));
+                OnPropertyChanged(nameof(ChildrenCount));
+            };
+        }
+
+        [OnDeserialized]
+        private void OnDeserialized(StreamingContext ctx)
+        {
+            Particles ??= new();
+            SubAssemblies ??= new();
+            Baskets ??= new();
+            HookCollections();
+            foreach (var sub in SubAssemblies) sub.SetParent(this);
+            foreach (var p in Particles) p.SetOwner(this);
+        }
+
+        // ===== Хелперы обхода =====
+
+        // Все узлы поддерева, включая сам узел
+        public IEnumerable<Assembly> SelfAndDescendants()
+        {
+            yield return this;
+            foreach (var sub in SubAssemblies)
+                foreach (var node in sub.SelfAndDescendants())
+                    yield return node;
+        }
+
+        // Защита от циклов: нельзя вложить узел в самого себя или в своего потомка
+        public bool CanNestInto(Assembly target)
+            => !ReferenceEquals(target, this) && !SelfAndDescendants().Contains(target);
+
+        // Расход листовых деталей на ОДНУ сборку этого узла: Title -> штук
+        public Dictionary<string, int> GetLeafUsagePerUnit()
+        {
+            var acc = new Dictionary<string, int>();
+            Accumulate(acc, 1);
+            return acc;
+        }
+
+        private void Accumulate(Dictionary<string, int> acc, int multiplier)
+        {
+            foreach (var p in Particles)
+            {
+                string key = p.Title ?? "";
+                int add = p.Count * multiplier;
+                acc[key] = acc.TryGetValue(key, out int v) ? v + add : add;
+            }
+            foreach (var sub in SubAssemblies)
+                sub.Accumulate(acc, multiplier * sub.Count);
+        }
     }
 
     [Serializable]
