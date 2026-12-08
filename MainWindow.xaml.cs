@@ -4138,52 +4138,48 @@ namespace Metal_Code
                 int totalAssemblyPieces = AssemblyWindow.A.Assemblies.Sum(a => a.Count);
                 float assemblyAddition = totalAssemblyPieces > 0 ? hiddenLooseTotal / totalAssemblyPieces : 0;
 
-                if (AssemblyWindow.A.Assemblies.Count > 0)
+                var partByTitle = Parts.Union(BasketControls.Select(b => b.Basket))
+                    .Where(p => !string.IsNullOrEmpty(p.Title))
+                    .GroupBy(p => p.Title!)
+                    .ToDictionary(g => g.Key, g => g.First());
+
+                bool Include(Particle p) =>
+                    !(p.Title != null && partByTitle.TryGetValue(p.Title, out var src) && src.IsHiddenInOffer);
+
+                foreach (var r in AssemblyWindow.A.Assemblies.EnumerateForExport(Include))
                 {
-                    foreach (var (node, level) in AssemblyWindow.A.Assemblies.Flatten())
+                    int rowCur = row;
+
+                    if (r.IsParticle)
                     {
-                        bool isRoot = level == 0;
-                        string indent = AssemblyTreeExtensions.Indent(level);
-                        int rowNode = row;
-
-                        if (isRoot)
-                        {
-                            float adjustedPrice = (float)Math.Ceiling(node.Price + assemblyAddition);
-                            worksheet.Cells[rowNode, 4].Value = node.Description;
-                            worksheet.Cells[rowNode, 5].Value = node.Title;
-                            worksheet.Cells[rowNode, 6].Value = node.Count;
-                            worksheet.Cells[rowNode, 7].Value = adjustedPrice;
-                            worksheet.Cells[rowNode, 8].Value = adjustedPrice * node.Count;
-                            worksheet.Row(rowNode).Style.Font.Bold = true;
-                        }
-                        else
-                        {
-                            worksheet.Cells[rowNode, 4].Value = node.Description;
-                            worksheet.Cells[rowNode, 5].Value = indent + node.Title;
-                            worksheet.Cells[rowNode, 6].Value = node.Count;
-                            worksheet.Cells[rowNode, 5, rowNode, 6].Style.Font.Bold = true;
-                            worksheet.Cells[rowNode, 5].Style.Indent = level;   // визуальный отступ Excel
-                        }
-                        row++;
-
-                        // Детали узла
-                        foreach (Particle particle in node.Particles)
-                        {
-                            if (particle.Count <= 0) continue;
-                            Part? part = Parts.FirstOrDefault(p => p.Title == particle.Title)
-                                      ?? BasketControls.Select(b => b.Basket).FirstOrDefault(p => p.Title == particle.Title);
-                            if (part is null || part.IsHiddenInOffer) continue;
-
-                            worksheet.Cells[row, 1].Value = part.Metal;
-                            worksheet.Cells[row, 2].Value = part.Destiny > 0 ? part.Destiny : "";
-                            worksheet.Cells[row, 3].Value = part.Accuracy;
-                            worksheet.Cells[row, 4].Value = part.Description;
-                            worksheet.Cells[row, 5].Value = indent + "   " + particle.Title;
-                            worksheet.Cells[row, 5].Style.Indent = level + 1;
-                            worksheet.Cells[row, 6].Value = particle.Count;
-                            row++;
-                        }
+                        partByTitle.TryGetValue(r.Particle!.Title ?? "", out Part? part);
+                        worksheet.Cells[rowCur, 1].Value = part?.Metal;
+                        worksheet.Cells[rowCur, 2].Value = part != null && part.Destiny > 0 ? (object)part.Destiny : "";
+                        worksheet.Cells[rowCur, 3].Value = part?.Accuracy;
+                        worksheet.Cells[rowCur, 4].Value = part?.Description;
+                        worksheet.Cells[rowCur, 5].Value = r.DisplayName;
+                        worksheet.Cells[rowCur, 5].Style.Indent = r.Level;
+                        worksheet.Cells[rowCur, 6].Value = r.Count;
                     }
+                    else if (r.IsRoot)
+                    {
+                        float adjustedPrice = (float)Math.Ceiling(r.Node.Price + assemblyAddition);
+                        worksheet.Cells[rowCur, 4].Value = r.Node.Description;
+                        worksheet.Cells[rowCur, 5].Value = r.DisplayName;
+                        worksheet.Cells[rowCur, 6].Value = r.Count;
+                        worksheet.Cells[rowCur, 7].Value = adjustedPrice;
+                        worksheet.Cells[rowCur, 8].Value = adjustedPrice * r.Count;
+                        worksheet.Row(rowCur).Style.Font.Bold = true;
+                    }
+                    else
+                    {
+                        worksheet.Cells[rowCur, 4].Value = r.Node.Description;
+                        worksheet.Cells[rowCur, 5].Value = r.DisplayName;
+                        worksheet.Cells[rowCur, 5].Style.Indent = r.Level;
+                        worksheet.Cells[rowCur, 6].Value = r.Count;
+                        worksheet.Cells[rowCur, 5, rowCur, 6].Style.Font.Bold = true;
+                    }
+                    row++;
                 }
 
                 // Нераспределенные детали — без изменений
@@ -4320,13 +4316,12 @@ namespace Metal_Code
 
             foreach (var cell in worksheet.Cells[8, 5, row + 8, 5])
             {
-
                 if (cell.Value == null || $"{cell.Value}" == "Дополнительные детали:") continue;
                 else if ($"{cell.Value}" == "Покупные изделия:") break;
-                // ⭐ Пропускаем узлы дерева (подсборки начинаются с маркера отступа)
-                if ($"{cell.Value}".StartsWith("–")) continue;
 
                 string? value = cell.Value.ToString();
+                // ⭐ Строки дерева с внутренними номерами ("<1.01-01> Стойка") не префиксуем
+                if (value != null && value.StartsWith("<")) continue;
 
                 // 1. Добавляем префикс
                 value = prefix + value;
@@ -6448,6 +6443,12 @@ namespace Metal_Code
                 int number = 1, row = 3;
                 var collect = Parts.Union(BasketControls.Select(p => p.Basket));
 
+                var exportRows = AssemblyWindow.A.Assemblies.EnumerateForExport().ToList();
+                var nodeLabel = exportRows.Where(r => !r.IsParticle)
+                                          .ToDictionary(r => r.Node, r => r.DisplayName);
+                var particleLabel = exportRows.Where(r => r.IsParticle)
+                                              .ToDictionary(r => r.Particle!, r => r.DisplayName);
+
                 foreach (var (node, level) in AssemblyWindow.A.Assemblies.Flatten())
                 {
                     row++;
@@ -6455,7 +6456,7 @@ namespace Metal_Code
                     int rowStart = row;
 
                     assemblysheet.Cells[row, 1].Value = level == 0 ? number : (object)"";
-                    assemblysheet.Cells[row, 3].Value = indent + node.Title;
+                    assemblysheet.Cells[row, 3].Value = nodeLabel.TryGetValue(node, out var nl) ? nl : node.Title;
                     assemblysheet.Cells[row, 3].Style.Indent = level;
                     assemblysheet.Cells[row, 4].Value = node.Description;
                     assemblysheet.Cells[row, 5].Value = node.Count;
@@ -6478,8 +6479,7 @@ namespace Metal_Code
                                 pic.SetSize(32, 32);
                                 pic.SetPosition(row - 1, 5, 1, 5);
                             }
-                            assemblysheet.Cells[row, 3].Value = indent + "   " + particle.Title;
-                            assemblysheet.Cells[row, 3].Style.Indent = level + 1;
+                            assemblysheet.Cells[row, 3].Value = particleLabel.TryGetValue(particle, out var pl) ? pl : particle.Title; assemblysheet.Cells[row, 3].Style.Indent = level + 1;
                             assemblysheet.Cells[row, 4].Value = part.Description;
                             if (part.Description != null && (part.Description.Contains('Т') || part.Description.Contains("ЛП")))
                                 assemblysheet.Cells[row, 1, row, 9].Style.Fill.SetBackground(System.Drawing.Color.Linen);
